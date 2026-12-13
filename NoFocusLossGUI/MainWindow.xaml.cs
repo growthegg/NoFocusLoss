@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -27,10 +28,17 @@ namespace NoFocusLossGUI
         private readonly DispatcherTimer _fadeTimer;
         private readonly Dictionary<int, FadeState> _fadeStates = new Dictionary<int, FadeState>();
         private const int TimerIntervalMs = 30;
+        private int _cleanupTickCounter = 0;
+        private bool _isInitialized = false;
+
+        private static readonly string SettingsPath =
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.txt");
 
         public MainWindow()
         {
             InitializeComponent();
+            LoadSettings();
+            _isInitialized = true;
 
             Dll32 = PeFile.Parse("NoFocusLoss.dll");
             Dll64 = PeFile.Parse("NoFocusLoss64.dll");
@@ -44,6 +52,63 @@ namespace NoFocusLossGUI
 
             this.Loaded += (s, e) => RefreshProcesses();
             this.Closing += MainWindow_Closing;
+        }
+
+        private void LoadSettings()
+        {
+            try
+            {
+                if (!File.Exists(SettingsPath))
+                    return;
+
+                foreach (var line in File.ReadAllLines(SettingsPath))
+                {
+                    int idx = line.IndexOf('=');
+                    if (idx <= 0)
+                        continue;
+
+                    string key = line.Substring(0, idx).Trim();
+                    string val = line.Substring(idx + 1).Trim();
+
+                    if (key == "AutoFade" && bool.TryParse(val, out bool autoFade))
+                    {
+                        AutoFadeCheckBox.IsChecked = autoFade;
+                    }
+                    else if (key == "InactiveVolume" &&
+                             double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double vol))
+                    {
+                        InactiveVolumeSlider.Value = Math.Max(0, Math.Min(100, vol));
+                    }
+                    else if (key == "FadeSpeed" &&
+                             double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double speed))
+                    {
+                        FadeSpeedSlider.Value = Math.Max(0, Math.Min(2.0, speed));
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void SaveSettings()
+        {
+            if (!_isInitialized)
+                return;
+
+            try
+            {
+                var lines = new[]
+                {
+                    "AutoFade=" + (AutoFadeCheckBox.IsChecked == true ? "true" : "false"),
+                    "InactiveVolume=" + InactiveVolumeSlider.Value.ToString("F0", CultureInfo.InvariantCulture),
+                    "FadeSpeed=" + FadeSpeedSlider.Value.ToString("F1", CultureInfo.InvariantCulture)
+                };
+                File.WriteAllLines(SettingsPath, lines);
+            }
+            catch
+            {
+            }
         }
 
         private void Refresh(object sender, RoutedEventArgs e)
@@ -134,31 +199,52 @@ namespace NoFocusLossGUI
             if (selected == null)
                 return;
 
-            PeFile dll = selected.Is64Bit ? Dll64 : Dll32;
-            Injector.Unload(selected, dll);
-
             int pid = GetProcessIdSafe(selected);
+            bool alive = pid > 0 && IsProcessRunning(pid);
+
+            if (alive)
+            {
+                try
+                {
+                    PeFile dll = selected.Is64Bit ? Dll64 : Dll32;
+                    Injector.Unload(selected, dll);
+                }
+                catch
+                {
+                }
+            }
+
             if (pid > 0 && _fadeStates.TryGetValue(pid, out FadeState state))
             {
-                AudioMuter.SetProcessVolume(pid, state.OriginalVolume);
+                if (alive)
+                    AudioMuter.SetProcessVolume(pid, state.OriginalVolume);
+
                 _fadeStates.Remove(pid);
             }
 
             InjectedProcesses.Items.Remove(selected);
-            ProcessBindTest.Add(selected);
-            ApplySearchFilter();
+
+            if (alive)
+            {
+                ProcessBindTest.Add(selected);
+                ApplySearchFilter();
+            }
         }
 
         private void InactiveVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             if (InactiveVolumeText != null)
                 InactiveVolumeText.Text = string.Format("{0:0}%", e.NewValue);
+
+            SaveSettings();
         }
 
         private void FadeSpeedSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             if (FadeSpeedText != null)
                 FadeSpeedText.Text = e.NewValue <= 0.01 ? "즉시" : string.Format("{0:0.0}초", e.NewValue);
+
+            SaveSettings();
         }
 
         private void AutoFadeCheckBox_Changed(object sender, RoutedEventArgs e)
@@ -175,12 +261,43 @@ namespace NoFocusLossGUI
                     }
                 }
             }
+
+            SaveSettings();
         }
 
         private void FadeTimer_Tick(object sender, EventArgs e)
         {
             if (InjectedProcesses.Items.Count == 0)
                 return;
+
+            // 약 1초마다 종료된 프로세스 자동 정리
+            _cleanupTickCounter++;
+            if (_cleanupTickCounter >= 33)
+            {
+                _cleanupTickCounter = 0;
+                var deadItems = new List<object>();
+
+                foreach (var item in InjectedProcesses.Items)
+                {
+                    if (item is ProcessInfo p)
+                    {
+                        int checkPid = GetProcessIdSafe(p);
+                        if (checkPid > 0 && !IsProcessRunning(checkPid))
+                        {
+                            deadItems.Add(item);
+                            _fadeStates.Remove(checkPid);
+                        }
+                    }
+                }
+
+                foreach (var dead in deadItems)
+                {
+                    InjectedProcesses.Items.Remove(dead);
+                }
+
+                if (InjectedProcesses.Items.Count == 0)
+                    return;
+            }
 
             bool autoFadeEnabled = AutoFadeCheckBox.IsChecked == true;
             float inactiveVolRatio = (float)(InactiveVolumeSlider.Value / 100.0);
@@ -214,7 +331,6 @@ namespace NoFocusLossGUI
                     _fadeStates[pid] = state;
                 }
 
-                // 비활성 상태이고 자동 페이드가 켜져 있을 때 -> 목표 볼륨으로 내리기
                 if (!isFocused && autoFadeEnabled)
                 {
                     if (!state.IsFadedOut)
@@ -231,7 +347,6 @@ namespace NoFocusLossGUI
                     float targetVol = Math.Min(state.OriginalVolume, inactiveVolRatio);
                     StepFade(pid, state, targetVol, fadeDurationSec);
                 }
-                // 활성 상태이거나 자동 페이드가 꺼져 있을 때 -> 원래 볼륨으로 복구
                 else
                 {
                     if (state.IsFadedOut)
@@ -241,6 +356,26 @@ namespace NoFocusLossGUI
                             state.IsFadedOut = false;
                     }
                 }
+            }
+        }
+
+        private static bool IsProcessRunning(int pid)
+        {
+            try
+            {
+                using (var p = Process.GetProcessById(pid))
+                {
+                    try { return !p.HasExited; }
+                    catch { return true; }
+                }
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+            catch
+            {
+                return true;
             }
         }
 
@@ -279,6 +414,7 @@ namespace NoFocusLossGUI
 
         private void MainWindow_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
+            SaveSettings();
             _fadeTimer.Stop();
             foreach (var kv in _fadeStates)
             {
