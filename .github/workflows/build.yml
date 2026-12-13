@@ -1,0 +1,22 @@
+name: Build NoFocusLoss
+on: [workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Restore & Build
+        run: |
+          nuget restore NoFocusLoss.sln
+          msbuild NoFocusLoss.sln /p:Configuration=Release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NoFocusLoss-Release
+          path: "**/Release/**"
