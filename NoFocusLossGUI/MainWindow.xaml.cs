@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Threading;
 using SharpestInjector;
 
@@ -12,6 +13,21 @@ namespace NoFocusLossGUI
 {
     public partial class MainWindow : Window
     {
+        private class FadeState
+        {
+            public float OriginalVolume = 1.0f;
+            public float CurrentVolume = 1.0f;
+            public bool IsFadedOut = false;
+        }
+
+        public List<ProcessInfo> ProcessBindTest = new List<ProcessInfo>();
+        private PeFile Dll32;
+        private PeFile Dll64;
+
+        private readonly DispatcherTimer _fadeTimer;
+        private readonly Dictionary<int, FadeState> _fadeStates = new Dictionary<int, FadeState>();
+        private const int TimerIntervalMs = 30;
+
         public MainWindow()
         {
             InitializeComponent();
@@ -19,27 +35,25 @@ namespace NoFocusLossGUI
             Dll32 = PeFile.Parse("NoFocusLoss.dll");
             Dll64 = PeFile.Parse("NoFocusLoss64.dll");
 
-            _muteTimer = new DispatcherTimer
+            _fadeTimer = new DispatcherTimer
             {
-                Interval = TimeSpan.FromMilliseconds(250)
+                Interval = TimeSpan.FromMilliseconds(TimerIntervalMs)
             };
-            _muteTimer.Tick += MuteTimer_Tick;
-            _muteTimer.Start();
+            _fadeTimer.Tick += FadeTimer_Tick;
+            _fadeTimer.Start();
 
+            this.Loaded += (s, e) => RefreshProcesses();
             this.Closing += MainWindow_Closing;
         }
 
-        public List<ProcessInfo> ProcessBindTest = new List<ProcessInfo>();
-
-        PeFile Dll32;
-        PeFile Dll64;
-        private readonly DispatcherTimer _muteTimer;
-        private readonly Dictionary<int, bool> _lastMuteState = new Dictionary<int, bool>();
-
         private void Refresh(object sender, RoutedEventArgs e)
         {
+            RefreshProcesses();
+        }
+
+        private void RefreshProcesses()
+        {
             ProcessBindTest.Clear();
-            Processes.Items.Clear();
 
             var injectedPids = new HashSet<int>();
             foreach (var item in InjectedProcesses.Items)
@@ -70,29 +84,46 @@ namespace NoFocusLossGUI
                 }
             }
 
-            ProcessBindTest = ProcessBindTest.OrderBy(x => x.ToString(), StringComparer.OrdinalIgnoreCase).ToList();
+            ProcessBindTest = ProcessBindTest
+                .OrderBy(x => x.ToString(), StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            ApplySearchFilter();
+        }
+
+        private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            ApplySearchFilter();
+        }
+
+        private void ApplySearchFilter()
+        {
+            if (Processes == null)
+                return;
+
+            string query = SearchBox != null ? SearchBox.Text.Trim() : "";
+            Processes.Items.Clear();
+
             foreach (var proc in ProcessBindTest)
             {
-                Processes.Items.Add(proc);
+                if (string.IsNullOrEmpty(query) ||
+                    proc.ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Processes.Items.Add(proc);
+                }
             }
         }
 
         private void Inject(object sender, RoutedEventArgs e)
         {
             var selected = Processes.SelectedItem as ProcessInfo;
-
             if (selected == null)
                 return;
 
-            PeFile dll = Dll64;
-
-            if (selected.Is64Bit == false)
-            {
-                dll = Dll32;
-            }
-
+            PeFile dll = selected.Is64Bit ? Dll64 : Dll32;
             Injector.Inject(selected, dll);
 
+            ProcessBindTest.Remove(selected);
             Processes.Items.Remove(selected);
             InjectedProcesses.Items.Add(selected);
         }
@@ -100,64 +131,160 @@ namespace NoFocusLossGUI
         private void Unload(object sender, RoutedEventArgs e)
         {
             var selected = InjectedProcesses.SelectedItem as ProcessInfo;
-
             if (selected == null)
                 return;
 
-            PeFile dll = Dll64;
-
-            if (selected.Is64Bit == false)
-            {
-                dll = Dll32;
-            }
-
+            PeFile dll = selected.Is64Bit ? Dll64 : Dll32;
             Injector.Unload(selected, dll);
 
             int pid = GetProcessIdSafe(selected);
-            if (pid > 0)
+            if (pid > 0 && _fadeStates.TryGetValue(pid, out FadeState state))
             {
-                AudioMuter.SetProcessMute(pid, false);
-                _lastMuteState.Remove(pid);
+                AudioMuter.SetProcessVolume(pid, state.OriginalVolume);
+                _fadeStates.Remove(pid);
             }
 
             InjectedProcesses.Items.Remove(selected);
-            Processes.Items.Add(selected);
+            ProcessBindTest.Add(selected);
+            ApplySearchFilter();
         }
 
-        private void MuteTimer_Tick(object sender, EventArgs e)
+        private void InactiveVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
-            if (InjectedProcesses.Items.Count == 0)
-                return;
+            if (InactiveVolumeText != null)
+                InactiveVolumeText.Text = string.Format("{0:0}%", e.NewValue);
+        }
 
-            uint activePid = AudioMuter.GetForegroundProcessId();
+        private void FadeSpeedSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (FadeSpeedText != null)
+                FadeSpeedText.Text = e.NewValue <= 0.01 ? "즉시" : string.Format("{0:0.0}초", e.NewValue);
+        }
 
-            foreach (var item in InjectedProcesses.Items)
+        private void AutoFadeCheckBox_Changed(object sender, RoutedEventArgs e)
+        {
+            if (AutoFadeCheckBox != null && AutoFadeCheckBox.IsChecked == false)
             {
-                if (item is ProcessInfo proc)
+                foreach (var kv in _fadeStates)
                 {
-                    int pid = GetProcessIdSafe(proc);
-                    if (pid <= 0)
-                        continue;
-
-                    bool shouldMute = (uint)pid != activePid;
-
-                    if (!_lastMuteState.TryGetValue(pid, out bool prevMute) || prevMute != shouldMute)
+                    if (kv.Value.IsFadedOut)
                     {
-                        AudioMuter.SetProcessMute(pid, shouldMute);
-                        _lastMuteState[pid] = shouldMute;
+                        AudioMuter.SetProcessVolume(kv.Key, kv.Value.OriginalVolume);
+                        kv.Value.CurrentVolume = kv.Value.OriginalVolume;
+                        kv.Value.IsFadedOut = false;
                     }
                 }
             }
         }
 
+        private void FadeTimer_Tick(object sender, EventArgs e)
+        {
+            if (InjectedProcesses.Items.Count == 0)
+                return;
+
+            bool autoFadeEnabled = AutoFadeCheckBox.IsChecked == true;
+            float inactiveVolRatio = (float)(InactiveVolumeSlider.Value / 100.0);
+            float fadeDurationSec = (float)FadeSpeedSlider.Value;
+            uint activePid = AudioMuter.GetForegroundProcessId();
+
+            foreach (var item in InjectedProcesses.Items)
+            {
+                var proc = item as ProcessInfo;
+                if (proc == null)
+                    continue;
+
+                int pid = GetProcessIdSafe(proc);
+                if (pid <= 0)
+                    continue;
+
+                bool isFocused = (uint)pid == activePid;
+
+                if (!_fadeStates.TryGetValue(pid, out FadeState state))
+                {
+                    float vol = AudioMuter.GetProcessVolume(pid);
+                    if (vol < 0f)
+                        continue;
+
+                    state = new FadeState
+                    {
+                        OriginalVolume = vol,
+                        CurrentVolume = vol,
+                        IsFadedOut = false
+                    };
+                    _fadeStates[pid] = state;
+                }
+
+                // 비활성 상태이고 자동 페이드가 켜져 있을 때 -> 목표 볼륨으로 내리기
+                if (!isFocused && autoFadeEnabled)
+                {
+                    if (!state.IsFadedOut)
+                    {
+                        float latestVol = AudioMuter.GetProcessVolume(pid);
+                        if (latestVol >= 0f)
+                        {
+                            state.OriginalVolume = latestVol;
+                            state.CurrentVolume = latestVol;
+                        }
+                        state.IsFadedOut = true;
+                    }
+
+                    float targetVol = Math.Min(state.OriginalVolume, inactiveVolRatio);
+                    StepFade(pid, state, targetVol, fadeDurationSec);
+                }
+                // 활성 상태이거나 자동 페이드가 꺼져 있을 때 -> 원래 볼륨으로 복구
+                else
+                {
+                    if (state.IsFadedOut)
+                    {
+                        bool finished = StepFade(pid, state, state.OriginalVolume, fadeDurationSec);
+                        if (finished)
+                            state.IsFadedOut = false;
+                    }
+                }
+            }
+        }
+
+        private static bool StepFade(int pid, FadeState state, float targetVol, float durationSec)
+        {
+            float diff = targetVol - state.CurrentVolume;
+            if (Math.Abs(diff) < 0.005f || durationSec <= 0.01f)
+            {
+                if (Math.Abs(diff) >= 0.001f)
+                {
+                    state.CurrentVolume = targetVol;
+                    AudioMuter.SetProcessVolume(pid, targetVol);
+                }
+                return true;
+            }
+
+            float step = (TimerIntervalMs / 1000.0f) / durationSec;
+            if (Math.Abs(diff) <= step)
+            {
+                state.CurrentVolume = targetVol;
+                AudioMuter.SetProcessVolume(pid, targetVol);
+                return true;
+            }
+
+            state.CurrentVolume = Clamp(state.CurrentVolume + Math.Sign(diff) * step, 0f, 1f);
+            AudioMuter.SetProcessVolume(pid, state.CurrentVolume);
+            return false;
+        }
+
+        private static float Clamp(float value, float min, float max)
+        {
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
+        }
+
         private void MainWindow_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            _muteTimer.Stop();
-            foreach (var pid in _lastMuteState.Keys.ToList())
+            _fadeTimer.Stop();
+            foreach (var kv in _fadeStates)
             {
-                AudioMuter.SetProcessMute(pid, false);
+                AudioMuter.SetProcessVolume(kv.Key, kv.Value.OriginalVolume);
             }
-            _lastMuteState.Clear();
+            _fadeStates.Clear();
         }
 
         private static int GetProcessIdSafe(ProcessInfo proc)
@@ -203,7 +330,30 @@ namespace NoFocusLossGUI
             return pid;
         }
 
-        public static void SetProcessMute(int pid, bool mute)
+        public static float GetProcessVolume(int pid)
+        {
+            float result = -1f;
+            ForEachSession(pid, volume =>
+            {
+                volume.GetMasterVolume(out float level);
+                result = level;
+            });
+            return result;
+        }
+
+        public static void SetProcessVolume(int pid, float level)
+        {
+            if (level < 0f) level = 0f;
+            if (level > 1f) level = 1f;
+
+            ForEachSession(pid, volume =>
+            {
+                Guid ctx = Guid.Empty;
+                volume.SetMasterVolume(level, ref ctx);
+            });
+        }
+
+        private static void ForEachSession(int pid, Action<ISimpleAudioVolume> action)
         {
             IMMDeviceEnumerator enumerator = null;
             IMMDevice device = null;
@@ -234,8 +384,7 @@ namespace NoFocusLossGUI
                                 ctl2.GetProcessId(out uint sessionPid);
                                 if (sessionPid == (uint)pid && ctl is ISimpleAudioVolume volume)
                                 {
-                                    Guid ctx = Guid.Empty;
-                                    volume.SetMute(mute, ref ctx);
+                                    action(volume);
                                 }
                             }
                         }
